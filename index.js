@@ -110,6 +110,31 @@ app.patch('/api/agents/reorder', authenticate, async (req, res) => {
 });
 // ========== FIN REORDER ==========
 
+// ========== SEUL UN ADMIN PEUT MODIFIER, SUPPRIMER OU CRÉER UN AGENT ADMIN ==========
+app.post('/api/agents', authenticate, (req, res, next) => {
+  if (req.agent.role !== 'admin' && req.body && req.body.role === 'admin') {
+    return res.status(403).json({ error: 'Seul un Admin peut créer un Admin.' });
+  }
+  next();
+});
+
+app.use('/api/agents/:id', authenticate, async (req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) || req.agent.role === 'admin') return next();
+  if (req.body && req.body.role === 'admin') {
+    return res.status(403).json({ error: 'Seul un Admin peut attribuer le profil Admin.' });
+  }
+  try {
+    const { rows } = await db.query('SELECT role FROM agents WHERE id = $1', [req.params.id]);
+    if (rows[0] && rows[0].role === 'admin') {
+      return res.status(403).json({ error: 'Seul un Admin peut modifier un Admin.' });
+    }
+  } catch (_err) {
+    // identifiant invalide : la route concernée décidera
+  }
+  next();
+});
+// ========== FIN PROTECTION ADMIN ==========
+
 app.use('/api/agents', agentsRouter);
 app.use('/api/teams', require('./routes/teams'));
 app.use('/api/leave-types', require('./routes/leave-types'));
