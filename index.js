@@ -149,6 +149,39 @@ app.put('/api/team-order', authenticate, async (req, res) => {
 });
 // ========== FIN ORDRE DES ÉQUIPES ==========
 
+// ========== REMPLACEMENTS AUTOMATIQUES (pour rétablir l'affectation initiale quand un congé est supprimé) ==========
+app.get('/api/auto-swaps', authenticate, async (_req, res) => {
+  try {
+    const { rows } = await db.query("SELECT value FROM app_settings WHERE key = 'auto_swaps'");
+    res.json({ swaps: rows[0]?.value || {} });
+  } catch (err) {
+    console.error('Erreur GET /api/auto-swaps:', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+
+app.put('/api/auto-swaps', authenticate, async (req, res) => {
+  if (!['admin', 'manager', 'coordinator'].includes(req.agent.role)) {
+    return res.status(403).json({ error: 'Accès refusé.' });
+  }
+  const swaps = req.body && req.body.swaps;
+  if (!swaps || typeof swaps !== 'object' || Array.isArray(swaps) || Object.keys(swaps).length > 2000) {
+    return res.status(400).json({ error: 'Données invalides.' });
+  }
+  try {
+    await db.query(
+      `INSERT INTO app_settings (key, value) VALUES ('auto_swaps', $1::jsonb)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [JSON.stringify(swaps)]
+    );
+    res.json({ swaps });
+  } catch (err) {
+    console.error('Erreur PUT /api/auto-swaps:', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+// ========== FIN REMPLACEMENTS AUTOMATIQUES ==========
+
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
