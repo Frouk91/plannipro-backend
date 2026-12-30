@@ -38,6 +38,24 @@ async function notifyTeams(title, text) {
   }
 }
 
+async function notifyDeletion(leave) {
+  const { rows } = await db.query(`
+    SELECT a.first_name, a.last_name, lt.code, lt.requires_approval,
+           TO_CHAR(l.start_date, 'YYYY-MM-DD') AS start_day,
+           TO_CHAR(l.end_date, 'YYYY-MM-DD') AS end_day
+    FROM (SELECT $1::date AS start_date, $2::date AS end_date) l
+    JOIN agents a ON a.id = $3
+    JOIN leave_types lt ON lt.id = $4
+  `, [leave.start_date, leave.end_date, leave.agent_id, leave.leave_type_id]);
+  const info = rows[0];
+  if (!info || !info.requires_approval || ['rueil', 'paris'].includes(String(info.code).toLowerCase())) return;
+  const period = info.start_day === info.end_day
+    ? `le ${frDate(info.start_day)}`
+    : `du ${frDate(info.start_day)} au ${frDate(info.end_day)}`;
+  const what = leave.status === 'pending' ? 'sa demande de congé' : 'son congé approuvé';
+  await notifyTeams('Congé annulé', `${info.first_name} ${info.last_name} a supprimé ${what} ${period}.`);
+}
+
 // '2026-12-31' -> '31/12/2026'
 const frDate = value => String(value).slice(0, 10).split('-').reverse().join('/');
 
@@ -177,6 +195,12 @@ router.delete('/:id', async (req, res) => {
 
     await db.query('DELETE FROM leaves WHERE id = $1', [req.params.id]);
     res.json({ success: true });
+
+    // Signale à Teams l'annulation faite par l'agent lui-même (demande en attente ou congé approuvé)
+    if (req.agent.role === 'agent' && ['pending', 'approved'].includes(leave.status)) {
+      // Après la réponse : une erreur ici ne doit pas affecter la suppression déjà faite
+      notifyDeletion(leave).catch(err => console.error('Notification Teams impossible :', err.message));
+    }
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Erreur serveur.' });
