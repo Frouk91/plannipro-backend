@@ -7,6 +7,40 @@ const { authenticate } = require('./auth-middleware');
 const router = express.Router();
 router.use(authenticate);
 
+// Notification Teams : l'URL du webhook vient de la variable d'environnement TEAMS_WEBHOOK_URL.
+// Une erreur d'envoi est seulement journalisée, elle ne bloque jamais la demande.
+async function notifyTeams(title, text) {
+  const url = process.env.TEAMS_WEBHOOK_URL;
+  if (!url) return;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({
+        type: 'message',
+        attachments: [{
+          contentType: 'application/vnd.microsoft.card.adaptive',
+          content: {
+            type: 'AdaptiveCard',
+            version: '1.4',
+            body: [
+              { type: 'TextBlock', weight: 'Bolder', text: title },
+              { type: 'TextBlock', wrap: true, text },
+            ],
+          },
+        }],
+      }),
+    });
+    if (!response.ok) console.error('Notification Teams refusée :', response.status);
+  } catch (err) {
+    console.error('Notification Teams impossible :', err.message);
+  }
+}
+
+// '2026-12-31' -> '31/12/2026'
+const frDate = value => String(value).slice(0, 10).split('-').reverse().join('/');
+
 // GET /api/leaves
 router.get('/', async (req, res) => {
   try {
@@ -80,6 +114,18 @@ router.post('/', async (req, res) => {
 
     const agent = agentResult.rows[0];
 
+    // Seules les demandes à valider sont signalées (pas les présences sur site)
+    if (status === 'pending' && !['rueil', 'paris'].includes(String(leaveType.code).toLowerCase())) {
+      const period = frDate(start_date) === frDate(end_date)
+        ? `le ${frDate(start_date)}`
+        : `du ${frDate(start_date)} au ${frDate(end_date)}`;
+      // Sans "await" : la réponse au site n'attend pas Teams
+      notifyTeams(
+        'Nouvelle demande à valider',
+        `${agent.first_name} ${agent.last_name} : demande de congé ${period}.`
+      );
+    }
+
     res.status(201).json({
       leave: {
         ...leave,
@@ -102,6 +148,10 @@ router.post('/', async (req, res) => {
 
 // PATCH /api/leaves/:id
 router.patch('/:id', async (req, res) => {
+  // Seuls les managers et les administrateurs peuvent valider ou refuser
+  if (req.agent.role !== 'manager' && req.agent.role !== 'admin') {
+    return res.status(403).json({ error: 'Non autorisé.' });
+  }
   try {
     const { status, comment } = req.body;
     const { rows } = await db.query(`
