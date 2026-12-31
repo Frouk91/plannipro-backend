@@ -59,6 +59,44 @@ async function notifyDeletion(leave) {
 // '2026-12-31' -> '31/12/2026'
 const frDate = value => String(value).slice(0, 10).split('-').reverse().join('/');
 
+// ── Un seul statut par jour et par agent : congé, Rueil ou Paris ──
+const statusOf = code => ['rueil', 'paris'].includes(String(code).toLowerCase()) ? String(code).toLowerCase() : 'conge';
+const isoDay = d => d.toISOString().slice(0, 10);
+const shiftDay = (day, n) => { const d = new Date(day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return isoDay(d); };
+const hasWeekday = (start, end) => {
+  for (let k = start; k <= end; k = shiftDay(k, 1)) {
+    if (![0, 6].includes(new Date(k + 'T00:00:00Z').getUTCDay())) return true;
+  }
+  return false;
+};
+
+async function findConflicts(agentId, code, start, end) {
+  const { rows } = await db.query(`
+    SELECT l.id, l.leave_type_id, l.status, l.reason, l.comment, lt.code, lt.label,
+           TO_CHAR(l.start_date, 'YYYY-MM-DD') AS start_day,
+           TO_CHAR(l.end_date, 'YYYY-MM-DD') AS end_day
+    FROM leaves l
+    LEFT JOIN leave_types lt ON lt.id = l.leave_type_id
+    WHERE l.agent_id = $1 AND l.status IN ('pending', 'approved')
+      AND l.start_date <= $3 AND l.end_date >= $2
+  `, [agentId, start, end]);
+  return rows.filter(r => statusOf(r.code) !== statusOf(code)
+    && hasWeekday(r.start_day > start ? r.start_day : start, r.end_day < end ? r.end_day : end));
+}
+
+// Retire la période [start, end] d'un enregistrement existant et conserve le reste
+async function trimLeave(client, agentId, old, start, end) {
+  const pieces = [[old.start_day, shiftDay(start, -1)], [shiftDay(end, 1), old.end_day]];
+  for (const [from, to] of pieces) {
+    if (from > to || !hasWeekday(from, to)) continue;
+    await client.query(`
+      INSERT INTO leaves (agent_id, leave_type_id, start_date, end_date, status, reason, comment)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `, [agentId, old.leave_type_id, from, to, old.status, old.reason, old.comment]);
+  }
+  await client.query('DELETE FROM leaves WHERE id = $1', [old.id]);
+}
+
 // GET /api/leaves
 router.get('/', async (req, res) => {
   try {
@@ -105,7 +143,7 @@ router.get('/', async (req, res) => {
 // POST /api/leaves
 router.post('/', async (req, res) => {
   try {
-    const { leave_type_code, start_date, end_date, reason, agent_id } = req.body;
+    const { leave_type_code, start_date, end_date, reason, agent_id, replace_conflicts } = req.body;
 
     const target_agent_id = (req.agent.role !== 'agent' && agent_id) ? agent_id : req.agent.id;
 
@@ -116,11 +154,34 @@ router.post('/', async (req, res) => {
     const autoApprove = !leaveType.requires_approval || req.agent.role === 'manager' || req.agent.role === 'admin';
     const status = autoApprove ? 'approved' : 'pending';
 
-    const { rows } = await db.query(`
-      INSERT INTO leaves (agent_id, leave_type_id, start_date, end_date, status, reason)
-      VALUES ($1, $2, $3, $4, $5, $6)
-      RETURNING *
-    `, [target_agent_id, leaveType.id, start_date, end_date, status, reason || null]);
+    const conflicts = await findConflicts(target_agent_id, leaveType.code, start_date, end_date);
+    if (conflicts.length && replace_conflicts !== true) {
+      return res.status(409).json({
+        code: 'STATUS_CONFLICT',
+        error: 'Un autre statut existe déjà sur cette période.',
+        new_label: leaveType.label,
+        conflicts: conflicts.map(c => ({ label: c.label, start: c.start_day, end: c.end_day })),
+      });
+    }
+
+    // Remplacement et nouvel enregistrement dans la même transaction, pour ne rien perdre en cas d'erreur
+    const client = db.connect ? await db.connect() : db;
+    let rows;
+    try {
+      if (db.connect) await client.query('BEGIN');
+      for (const old of conflicts) await trimLeave(client, target_agent_id, old, start_date, end_date);
+      ({ rows } = await client.query(`
+        INSERT INTO leaves (agent_id, leave_type_id, start_date, end_date, status, reason)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING *
+      `, [target_agent_id, leaveType.id, start_date, end_date, status, reason || null]));
+      if (db.connect) await client.query('COMMIT');
+    } catch (err) {
+      if (db.connect) await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      if (db.connect) client.release();
+    }
 
     const leave = rows[0];
 
